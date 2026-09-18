@@ -50,6 +50,7 @@ context_refiner note).
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import logging
 import math
@@ -61,6 +62,11 @@ from typing import Any, NamedTuple
 import torch
 
 from comfy.patcher_extension import WrappersMP
+
+try:  # the Comfy model compiler; absent on older ComfyUI
+    import comfy.model_prefetch as _model_prefetch
+except Exception:  # pragma: no cover
+    _model_prefetch = None
 
 KEY = "minimax_h3_negpip"
 COND_WEIGHTS_KEY = "minimax_h3_negpip_weights"
@@ -83,6 +89,36 @@ _STATS = {"emitted": 0}
 _LOG_STATE = {}
 _MEASURE_STATE = {}
 _ACTIVE = threading.local()
+
+# Index/multiplier tensors, keyed by (what they contain, device, dtype) and held for the
+# whole sampling run. See _pause_malloc_graph: allocating them per call inside the recorded
+# region is what aborted the process, so they are built once and reused every step, and the
+# frees happen in outer_sample_wrapper, outside the recording.
+_RUN_TENSORS = {}
+
+
+def _pause_malloc_graph():
+    """Allocate outside the Comfy model compiler's malloc-graph recording.
+
+    MiniMaxH3Model.forward wraps the whole forward - and therefore every wrapper in it -
+    in comfy.model_prefetch.malloc_graph_begin/end when the compiler is enabled
+    (`not --disable-comfy-compiler and aimdo_enabled and cuda`). The recording reconciles
+    the allocation/free sequence when it closes, so a device allocation that appears
+    inside it without being part of the recorded pattern aborts the process at
+    malloc_graph_end() - `Fatal Python error: Aborted`, with the traceback pointing at
+    comfy/ldm/minimax/model.py in forward rather than at anything here.
+
+    comfy.model_prefetch.pause_malloc_graph() is the sanctioned way out; ComfyUI uses it
+    itself around its own out-of-band allocations (the BLAS workspace warmup and the
+    CUDAGraph object). No-op on builds without the compiler.
+    """
+    pause = getattr(_model_prefetch, "pause_malloc_graph", None)
+    if pause is None:
+        return contextlib.nullcontext()
+    try:
+        return pause()
+    except Exception:  # pragma: no cover - never let the guard break sampling
+        return contextlib.nullcontext()
 
 
 def _log_once(tag, message, *args):
@@ -569,21 +605,36 @@ def _weights_for_call(cfg, transformer_options, context):
     return weights, ranges, appended
 
 
-def _index_tensors(state, device, dtype):
-    """Position/multiplier tensors for the global set and every timed group."""
-    cached = state["cache"].get((device, dtype))
-    if cached is None:
-        def build(positions, mults):
-            return (torch.tensor(positions, device=device, dtype=torch.long),
-                    torch.tensor(mults, device=device, dtype=dtype).view(1, 1, -1, 1))
+def _tensor_key(state):
+    """What the index tensors would contain, so identical steps reuse the same ones."""
+    return (tuple(state["global"][0]), tuple(state["global"][1]),
+            tuple((tuple(positions), tuple(mults)) for positions, mults in state["groups"]),
+            tuple(state["timed_positions"]))
 
-        cached = {
-            "global": build(*state["global"]) if state["global"][0] else None,
-            "groups": [build(positions, mults) for positions, mults in state["groups"]],
-            "timed": (torch.tensor(state["timed_positions"], device=device, dtype=torch.long)
-                      if state["timed_positions"] else None),
-        }
-        state["cache"][(device, dtype)] = cached
+
+def _index_tensors(state, device, dtype):
+    """Position/multiplier tensors for the global set and every timed group.
+
+    Built once per sampling run per (contents, device, dtype) and held in _RUN_TENSORS:
+    every diffusion step and every one of the 50 blocks reuses them, so the recorded
+    region sees no allocation at all after the first block of the first step. That first
+    build is done under _pause_malloc_graph().
+    """
+    key = (state.setdefault("key", _tensor_key(state)), device, dtype)
+    cached = _RUN_TENSORS.get(key)
+    if cached is None:
+        with _pause_malloc_graph():
+            def build(positions, mults):
+                return (torch.tensor(positions, device=device, dtype=torch.long),
+                        torch.tensor(mults, device=device, dtype=dtype).view(1, 1, -1, 1))
+
+            cached = {
+                "global": build(*state["global"]) if state["global"][0] else None,
+                "groups": [build(positions, mults) for positions, mults in state["groups"]],
+                "timed": (torch.tensor(state["timed_positions"], device=device, dtype=torch.long)
+                          if state["timed_positions"] else None),
+            }
+        _RUN_TENSORS[key] = cached
     return cached
 
 
@@ -628,8 +679,17 @@ def _measure_attention_mass(q, k, state):
     text_len = int(state.get("text_len", 0))
     measured = {}
     report = []
-    for label, rows in (("appended rows", list(state["timed_positions"])),
-                        ("all text rows", list(range(text_len)))):
+    # "appended rows" are the lifted phrases' own rows, which is what the scheme's authority
+    # rests on; "flipped rows" is every row carrying a multiplier (the same set for a plain
+    # negative weight, wider once positive weights or protect_text_rows are in play).
+    candidates = [("appended rows", list(state.get("appended_rows") or [])),
+                  ("flipped rows", list(state.get("weighted_rows") or [])),
+                  ("all text rows", list(range(text_len)))]
+    seen = set()
+    for label, rows in candidates:
+        if not rows or tuple(rows) in seen:
+            continue
+        seen.add(tuple(rows))
         values = mass(rows)
         if values is None:
             continue
@@ -663,22 +723,27 @@ def _make_attention_hook(original_attention, container_class):
             return original_attention(q, k, v, heads, mask=mask, skip_reshape=skip_reshape,
                                       transformer_options=transformer_options, **kwargs)
 
+        # peek(), not take(): AttentionTensorContainer is a single-owner handle and the
+        # backend consumes it, which is how the allocator knows when q/k/v die. Draining
+        # the caller's containers here and handing the backend fresh ones defers those
+        # frees until this function returns, and that reordering is what the compiler's
+        # malloc graph aborts on. Peeking leaves ownership exactly where Attention.forward
+        # put it, and the untimed path below multiplies V in place - no allocation, no
+        # change to the free order, so the recorded pattern still holds.
         wrapped = isinstance(q, container_class)
-        qt = q.take() if wrapped else q
-        kt = k.take() if wrapped else k
-        vt = v.take() if wrapped else v
+        qt = q.peek() if wrapped else q
+        kt = k.peek() if wrapped else k
+        vt = v.peek() if wrapped else v
 
-        def wrap(t):
-            return container_class(t) if wrapped else t
-
-        def run(query, values):
-            return original_attention(wrap(query), wrap(kt), wrap(values), heads, mask=mask,
-                                      skip_reshape=skip_reshape, transformer_options=transformer_options, **kwargs)
-
-        if state.get("measure") and not _MEASURE_STATE.get("done") and state["timed_positions"]:
+        # gate on any row we actually touch, not just the timed ones: a plain (word:-1.0)
+        # puts every appended row in the always-on set, so gating on timed_positions meant
+        # the diagnostic never fired in the one configuration everybody uses
+        if (state.get("measure") and not _MEASURE_STATE.get("done")
+                and (state.get("appended_rows") or state.get("weighted_rows"))):
             _MEASURE_STATE["done"] = True
             try:
-                _measure_attention_mass(qt, kt, state)
+                with _pause_malloc_graph():  # the measurement is all temporaries
+                    _measure_attention_mass(qt, kt, state)
             except Exception:
                 logging.exception("MiniMax H3 NegPiP: the attention mass measurement failed.")
 
@@ -694,21 +759,41 @@ def _make_attention_hook(original_attention, container_class):
             if index["timed"] is not None:
                 _log_once("noquery", "MiniMax H3 NegPiP: this attention call cannot be split by query "
                                      "(seq %s), the time ranges are ignored here.", tuple(qt.shape))
-            return run(qt, vt)
+            # hand the caller's own containers to the backend, untouched
+            return original_attention(q, k, v, heads, mask=mask, skip_reshape=skip_reshape,
+                                      transformer_options=transformer_options, **kwargs)
 
-        # the timed rows are a handful of text tokens: keep them and restore per chunk,
-        # so every chunk sees the original V plus only its own groups' multipliers
-        timed = index["timed"]
-        pristine = vt[:, :, timed, :].clone()
-        outs = []
-        for a, b, active in chunks:
+        # Time ranges: the queries are split, so the backend is called several times over
+        # the same k/v. Single-owner containers cannot be reused, so this path does have to
+        # take() them and rewrap per call, and it slices/concatenates - all of which
+        # allocates. Keep the whole thing out of the recording.
+        if wrapped:
+            q.take()
+            k.take()
+            v.take()
+
+        def wrap(t):
+            return container_class(t) if wrapped else t
+
+        def run(query, values):
+            return original_attention(wrap(query), wrap(kt), wrap(values), heads, mask=mask,
+                                      skip_reshape=skip_reshape, transformer_options=transformer_options, **kwargs)
+
+        with _pause_malloc_graph():
+            # the timed rows are a handful of text tokens: keep them and restore per chunk,
+            # so every chunk sees the original V plus only its own groups' multipliers
+            timed = index["timed"]
+            pristine = vt[:, :, timed, :].clone()
+            outs = []
+            for a, b, active in chunks:
+                vt[:, :, timed, :] = pristine
+                for group in active:
+                    positions, mults = index["groups"][group]
+                    vt[:, :, positions, :] *= mults
+                outs.append(run(qt[:, :, a:b, :], vt))
             vt[:, :, timed, :] = pristine
-            for group in active:
-                positions, mults = index["groups"][group]
-                vt[:, :, positions, :] *= mults
-            outs.append(run(qt[:, :, a:b, :], vt))
-        vt[:, :, timed, :] = pristine
-        return outs[0] if len(outs) == 1 else torch.cat(outs, dim=1)
+            out = outs[0] if len(outs) == 1 else torch.cat(outs, dim=1)
+        return out
 
     return attention
 
@@ -772,6 +857,8 @@ def diffusion_model_wrapper(executor, x, timestep, context, transformer_options=
     glob, groups = _multipliers(weights, ranges, appended, cfg)
     if not glob[0] and not groups:
         return executor(x, timestep, context, transformer_options, **kwargs)
+    text_len = int(context.shape[1])
+    appended_rows = list(range(max(0, text_len - int(appended or 0)), text_len))
 
     layout, latent_t, audio_t = _layout_for_call(dm, kwargs.get("minimax_payload") or {}, context, x)
     seq_len = int(layout.seq_len)
@@ -793,8 +880,9 @@ def diffusion_model_wrapper(executor, x, timestep, context, transformer_options=
         "global": glob,
         "groups": [mults for _, mults in groups],
         "timed_positions": sorted({i for _, (positions, _) in groups for i in positions}),
+        "appended_rows": appended_rows,
+        "weighted_rows": sorted(set(glob[0]) | {i for _, (positions, _) in groups for i in positions}),
         "chunks": _chunks_by_active_set(group_rows, seq_len) if groups else [],
-        "cache": {},
     }
 
     blocks = _block_indices(cfg, len(dm.blocks))
@@ -858,7 +946,13 @@ def outer_sample_wrapper(executor, *args, **kwargs):
     # this reset a repeat run with the same settings would print nothing at all
     _LOG_STATE.clear()
     _MEASURE_STATE.clear()
-    return executor(*args, **kwargs)
+    # This runs outside MiniMaxH3Model.forward, so it is the one place the index tensors
+    # can be released without the free landing inside the compiler's malloc-graph recording.
+    _RUN_TENSORS.clear()
+    try:
+        return executor(*args, **kwargs)
+    finally:
+        _RUN_TENSORS.clear()
 
 
 def calc_cond_batch_wrapper(executor, model, conds, x_in, timestep, model_options):
