@@ -56,6 +56,7 @@ import logging
 import math
 import numbers
 import re
+import sys
 import threading
 from typing import Any, NamedTuple
 
@@ -88,6 +89,7 @@ OPEN_END = 1.0e9
 _STATS = {"emitted": 0}
 _LOG_STATE = {}
 _MEASURE_STATE = {}
+_HOOK_STATE = {"ran": 0}   # did our attention hook actually get called this call
 _ACTIVE = threading.local()
 
 # Index/multiplier tensors, keyed by (what they contain, device, dtype) and held for the
@@ -730,6 +732,7 @@ def _make_attention_hook(original_attention, container_class):
         # malloc graph aborts on. Peeking leaves ownership exactly where Attention.forward
         # put it, and the untimed path below multiplies V in place - no allocation, no
         # change to the free order, so the recorded pattern still holds.
+        _HOOK_STATE["ran"] += 1
         wrapped = isinstance(q, container_class)
         qt = q.peek() if wrapped else q
         kt = k.peek() if wrapped else k
@@ -775,9 +778,22 @@ def _make_attention_hook(original_attention, container_class):
         def wrap(t):
             return container_class(t) if wrapped else t
 
+        # A split query set is no longer self-attention: q is shorter than k/v. Sparse
+        # attention overrides assume q.shape == k.shape - H3 SLA derives S from q and hands
+        # both to ck.sol_attn, which rejects the mismatch, and its except branch then drops
+        # to dense for the WHOLE REST OF THE RUN. Ask for dense on these calls only, via the
+        # per-call escape hatch SLA itself checks (`_h3sla_dense`), so the sparse path stays
+        # available to every other call instead of being disabled by a caught exception.
+        split_options = dict(transformer_options) if isinstance(transformer_options, dict) else {}
+        split_options["_h3sla_dense"] = True
+        if isinstance(transformer_options, dict) and transformer_options is not split_options:
+            _log_once("sparse", "MiniMax H3 NegPiP: the time ranged / protected weights split the "
+                                "queries, so those attention calls run dense. A sparse attention "
+                                "override (e.g. H3 SLA) cannot serve a query subset.")
+
         def run(query, values):
             return original_attention(wrap(query), wrap(kt), wrap(values), heads, mask=mask,
-                                      skip_reshape=skip_reshape, transformer_options=transformer_options, **kwargs)
+                                      skip_reshape=skip_reshape, transformer_options=split_options, **kwargs)
 
         with _pause_malloc_graph():
             # the timed rows are a handful of text tokens: keep them and restore per chunk,
@@ -831,6 +847,38 @@ def _restore_modules(installed):
             del module._negpip_patched
         except AttributeError:
             pass
+
+
+def _attention_modules(dm, blocks):
+    """Every module whose `optimized_attention` global these blocks will actually call.
+
+    comfy/ldm/minimax/model.py does `from comfy.ldm.modules.attention import
+    optimized_attention` and calls the bare name, so swapping that module's global is
+    what puts this node in the path - as long as the stock Attention.forward is the one
+    running.
+
+    A third-party node that replaces Attention.forward with its own implementation binds
+    its OWN reference to optimized_attention at import time (KJNodes' "MiniMax H3 Low VRAM
+    Attention" is exactly this: `from comfy.ldm.modules.attention import
+    optimized_attention`, then `add_object_patch` on blocks.N.attn.forward). Its calls
+    never reach the swapped global, so NegPiP silently does nothing at all - no value
+    multiplication, no measurement, no error, and no crash either, because nothing of ours
+    runs. Follow whichever forward is actually installed back to its defining module and
+    swap that module's global too.
+    """
+    modules = [_minimax_module()]
+    for i in blocks:
+        function = getattr(dm.blocks[i].attn, "forward", None)
+        function = getattr(function, "__func__", function)
+        module = sys.modules.get(getattr(function, "__module__", "") or "")
+        if module is None or module in modules:
+            continue
+        if callable(getattr(module, "optimized_attention", None)):
+            modules.append(module)
+            _log_once("foreign", "MiniMax H3 NegPiP: %s replaced Attention.forward; patching its "
+                                 "optimized_attention too, or none of this would apply.",
+                      module.__name__)
+    return modules
 
 
 def _block_indices(cfg, count):
@@ -887,15 +935,20 @@ def diffusion_model_wrapper(executor, x, timestep, context, transformer_options=
 
     blocks = _block_indices(cfg, len(dm.blocks))
     _log_once("applied", "MiniMax H3 NegPiP: %d always-on and %d row restricted token(s) of %d "
-                         "(%d appended), %d/%d blocks, %d attention chunk(s).",
+                         "(%d appended), %d/%d blocks, %d attention chunk(s), measure=%s.",
               len(glob[0]), len(state["timed_positions"]), int(context.shape[1]), int(appended or 0),
-              len(blocks), len(dm.blocks), len(state["chunks"]))
+              len(blocks), len(dm.blocks), len(state["chunks"]), state["measure"])
 
     minimax_model = _minimax_module()
-    original_attention = minimax_model.optimized_attention
-    minimax_model.optimized_attention = _make_attention_hook(
-        original_attention, minimax_model.AttentionTensorContainer)
+    # resolve the call sites BEFORE wrapping attn.forward, or every forward would trace
+    # back to this module instead of the one that really owns it
+    targets = [(module, module.optimized_attention) for module in _attention_modules(dm, blocks)]
+    hook = _make_attention_hook(minimax_model.optimized_attention,
+                                minimax_model.AttentionTensorContainer)
+    for module, _ in targets:
+        module.optimized_attention = hook
     installed = []
+    _HOOK_STATE["ran"] = 0
     try:
         for i in blocks:
             entry = _patch_attention_module(dm.blocks[i].attn, state)
@@ -904,7 +957,13 @@ def diffusion_model_wrapper(executor, x, timestep, context, transformer_options=
         return executor(x, timestep, context, transformer_options, **kwargs)
     finally:
         _restore_modules(installed)
-        minimax_model.optimized_attention = original_attention
+        for module, original in targets:
+            module.optimized_attention = original
+        if not _HOOK_STATE["ran"]:
+            _log_once("bypassed", "MiniMax H3 NegPiP: the weights never reached an attention call - "
+                                  "something replaced the attention path without going through "
+                                  "optimized_attention, so NOTHING was subtracted. Disable other "
+                                  "H3 attention nodes and retry.")
 
 
 def _collect_weights_by_uuid(conds) -> dict:
